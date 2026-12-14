@@ -9,7 +9,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # write: the package is also pushed to the release-build branch (last step).
+  contents: write
 
 jobs:
   build:
@@ -44,3 +45,21 @@ jobs:
           name: own-radio-asi
           path: dist/
           if-no-files-found: error
+
+      # The package on a branch of its own, so it can be fetched with git (no browser download).
+      - name: Push the package to the release-build branch
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $sha = git rev-parse --short HEAD
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item -Recurse dist/* out/
+          Set-Location out
+          git init -q -b release-build
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "own_radio.asi package built from $sha"
+          git push -q -f "https://x-access-token:$env:TOKEN@github.com/${{ github.repository }}.git" release-build
