@@ -45,7 +45,12 @@ pub enum Command {
     Previous,
     /// The song ended (from the player's own event).
     Ended,
+    /// Our volume up or down by 5 (of 100), saved to own_radio.ini.
+    VolumeUp,
+    VolumeDown,
 }
+
+const VOLUME_STEP: f64 = 0.05;
 
 pub struct Library {
     pub folder: PathBuf,
@@ -126,6 +131,9 @@ fn track_details(path: &Path, artist: &str, title: &str) -> (String, String) {
 fn load(player: &MediaPlayer, path: &Path) -> windows::core::Result<(String, String)> {
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.get()?;
     let source = MediaSource::CreateFromStorageFile(&file.cast::<IStorageFile>()?)?;
+    // Opened here, on the music thread: a file Windows cannot open (0xC00D36C4, e.g. a FLAC with
+    // a large embedded cover) is reported and skipped instead of playing silence.
+    source.OpenAsync()?.get()?;
     player.SetSource(&source.cast::<IMediaPlaybackSource>()?)?;
     let (artist, title) = file.Properties()
         .and_then(|props| props.GetMusicPropertiesAsync())
@@ -154,7 +162,8 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
     if let Ok(manager) = player.CommandManager() {
         let _ = manager.SetIsEnabled(false);
     }
-    if let Err(error) = player.SetVolume(library.volume) {
+    let mut volume = library.volume;
+    if let Err(error) = player.SetVolume(volume) {
         say(format!("audio: could not set volume ({error})"));
     }
     let _ = player.MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(move |_, _| {
@@ -172,6 +181,16 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if let Command::VolumeUp | Command::VolumeDown = command {
+            let step = if matches!(command, Command::VolumeUp) { VOLUME_STEP } else { -VOLUME_STEP };
+            volume = ((volume + step) * 20.0).round().clamp(0.0, 20.0) / 20.0;
+            match player.SetVolume(volume) {
+                Ok(()) => say(format!("audio: volume {:.0}", volume * 100.0)),
+                Err(error) => say(format!("audio: could not set volume ({error})")),
+            }
+            crate::save_volume(volume);
+            continue;
+        }
         // The folder is read again each time music starts with none loaded (files may be added).
         if songs.is_empty() || (!loaded && matches!(command, Command::Play)) {
             let scan_started = std::time::Instant::now();
@@ -231,6 +250,8 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
             // Next, Previous or the end of a song while paused stay paused.
             Command::Next | Command::Previous | Command::Ended => playing,
             Command::Play => true,
+            // Handled above, before the folder scan.
+            Command::VolumeUp | Command::VolumeDown => playing,
         };
         let done = if play { player.Play() } else { player.Pause() };
         if let Err(e) = done {

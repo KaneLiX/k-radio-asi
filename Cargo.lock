@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "own-radio"
-version = "1.0.0-asi.1"
+version = "1.0.0-asi.2"
 dependencies = [
  "png",
  "windows",

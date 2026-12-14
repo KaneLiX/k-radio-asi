@@ -1,6 +1,6 @@
 [package]
 name = "own-radio"
-version = "1.0.0-asi.1"
+version = "1.0.0-asi.2"
 edition = "2021"
 description = "Own Radio: your own music files as the car radio in GTA VI, a standalone ASI for larp's mods folder"
 license = "GPL-3.0-or-later"

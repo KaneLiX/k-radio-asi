@@ -36,8 +36,9 @@
 | --- | --- |
 | `folder` | 音乐文件夹，会扫描子文件夹。留空则用 `%USERPROFILE%\Music` |
 | `shuffle` | `on` 每次随机顺序；`off` 按路径排序 |
-| `volume` | 本地音乐音量，0–100（不是游戏里的电台音量条） |
+| `volume` | 本地音乐音量，0–100，默认 40。音乐走的是 Windows 声音通道，不经过游戏混音，游戏里的音量条管不到它；在游戏里用下面两个音量键按耳朵对齐其他电台，调好的值会自动存回这里 |
 | `key_next` / `key_previous` | 下一首、上一首，默认 PageUp / PageDown。只在收听本台、且游戏窗口在前台时有效 |
+| `key_volume_up` / `key_volume_down` | 音量 +5 / -5，默认 Home / End。同样只在收听本台、且游戏窗口在前台时有效 |
 | `station_name` | 轮盘上的电台名，最多 96 字节 UTF-8 |
 | `logo_file` | 台标 PNG，可以写相对 .asi 所在文件夹的路径，也可以写绝对路径 |
 
@@ -80,6 +81,8 @@ logo: station texture replaced
 | `another copy of Own Radio is already running` | 有两份在运行（旧的 xinput1_4.dll 或第二个 .asi），这一份自动关闭 |
 | `audio: folder scan stopped at ...` | 音乐文件夹太大或太慢：最多扫描 10 万首、60 秒 |
 | `slow tick: N ms` | 本 mod 在游戏线程上的某一帧超过 20 ms，请把日志发给作者 |
+| `game paused (pause menu or map)` / `game stopped running scripts` | 打开暂停菜单、地图或读取时音乐自动暂停；回到游戏自动继续 |
+| `... does not play (...): skipped` | 这首歌 Windows 打不开（比如内嵌大封面的 FLAC，错误 0xC00D36C4），已跳过 |
 
 日志超过约 1 MB 时，下次启动会清空重写。
 

@@ -54,7 +54,13 @@ const SET_ENTITY_RADIO_VOLUME: (u64, usize) = (0x3ABE_57D5_95F9_AD3F, 0x04BF_8A1
 const GET_ENTITY_RADIO_IS_ON: (u64, usize) = (0x2D6C_7D8A_7350_6B74, 0x04BF_3FF0); // (handle, bool) -> bool
 const FIND_ENTITY_RADIO_SONG_TEXT: (u64, usize) = (0x2698_153D_BC2B_0B9A, 0x04BF_3A10); // (handle) -> i32 key
 const FIND_ENTITY_RADIO_ARTIST_TEXT: (u64, usize) = (0x4561_E0BA_4D1C_E9CA, 0x04BF_39B0); // (handle) -> i32 key
-const NATIVES: [(u64, usize); 8] = [
+/// Game time and frame time (VISE natives.1.0.2.1.json, MISC): both stand still while the game is
+/// paused (pause menu, map), which pauses our music as the game pauses its own radio.
+const GET_GAME_TIMER: (u64, usize) = (0x582C_0998_B098_1713, 0x03E8_5810); // () -> i32 ms
+const GET_FRAME_TIME: (u64, usize) = (0xEB31_C3C7_A18D_FDD6, 0x03E8_5740); // () -> f32 s
+const NATIVES: [(u64, usize); 10] = [
+    GET_GAME_TIMER,
+    GET_FRAME_TIME,
     GET_ENTITY_RADIO_IS_ON,
     PLAYER_PED_ID,
     IS_PED_IN_ANY_VEHICLE,
@@ -84,6 +90,11 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static IN_HOOK: AtomicBool = AtomicBool::new(false);
 static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
+/// GetTickCount64 at the last entry of the script hook (any script thread): a game that stops
+/// running scripts (paused, loading) stops this clock, and the watchdog pauses the music.
+static LAST_SCRIPT: AtomicU64 = AtomicU64::new(0);
+/// No script run for this long while our music plays: the game is paused or loading.
+const SCRIPT_STALL_MS: u64 = 400;
 
 /// Keep a Rust panic from crossing a native callback boundary.
 pub(crate) fn guard_callback<T>(label: &str, body: impl FnOnce() -> T) -> Option<T> {
@@ -182,17 +193,21 @@ pub(crate) fn log(line: &str) {
 
 struct Settings {
     library: media::Library,
-    keys: [(i32, Command); 2],
+    keys: [(i32, Command); 4],
     station_name: String,
     logo_file: PathBuf,
 }
 
+const KEY_NAMES: [&str; 4] = ["key_next", "key_previous", "key_volume_up", "key_volume_down"];
+
 const DEFAULT_INI: &str = "\
 folder =
 shuffle = on
-volume = 70
+volume = 40
 key_next = PageUp
 key_previous = PageDown
+key_volume_up = Home
+key_volume_down = End
 \
 station_name = CLAUDE RADIO FM
 logo_file = logo.png
@@ -228,8 +243,8 @@ fn key_code(name: &str) -> Option<i32> {
 
 fn load_settings() -> Settings {
     let mut settings = Settings {
-        library: media::Library { folder: music_folder(), shuffle: true, volume: 0.7 },
-        keys: [(0x21, Command::Next), (0x22, Command::Previous)],
+        library: media::Library { folder: music_folder(), shuffle: true, volume: 0.4 },
+        keys: [(0x21, Command::Next), (0x22, Command::Previous), (0x24, Command::VolumeUp), (0x23, Command::VolumeDown)],
         station_name: "CLAUDE RADIO FM".into(),
         logo_file: "logo.png".into(),
     };
@@ -264,8 +279,8 @@ fn load_settings() -> Settings {
                 Ok(v) if v.is_finite() => settings.library.volume = v.clamp(0.0, 100.0) / 100.0,
                 _ => log(&format!("settings: volume = {value} is not a number (0 to 100)")),
             },
-            "key_next" | "key_previous" => {
-                let slot = ["key_next", "key_previous"].iter().position(|k| *k == key).unwrap_or(0);
+            "key_next" | "key_previous" | "key_volume_up" | "key_volume_down" => {
+                let slot = KEY_NAMES.iter().position(|k| *k == key).unwrap_or(0);
                 match key_code(value) {
                     Some(code) => settings.keys[slot].0 = code,
                     None => log(&format!("settings: {key} = {value} is not a key")),
@@ -275,6 +290,34 @@ fn load_settings() -> Settings {
         }
     }
     settings
+}
+
+/// Writes `volume` (0.0 to 1.0) back to own_radio.ini, so a level set with the keys stays.
+/// Called from the music thread, never the game's.
+pub(crate) fn save_volume(volume: f64) {
+    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.ini")) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let value = (volume * 100.0).round() as i64;
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let t = line.trim_start_matches('\u{feff}').trim_start();
+            if !found && t.strip_prefix("volume").is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                found = true;
+                format!("volume = {value}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("volume = {value}"));
+    }
+    if let Err(error) = std::fs::write(&path, lines.join(eol) + eol) {
+        log(&format!("settings: could not save volume = {value} ({error})"));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,7 +385,27 @@ struct State {
     station_added: bool,
     /// The car whose radio we muted, to give its sound back.
     muted: Option<(u64, u64)>,
-    keys_down: [bool; 2],
+    keys_down: [bool; 4],
+    /// Whether the game is paused (pause menu, map), from its timers.
+    paused: bool,
+    /// The game timer's last value and when (GetTickCount64) it last moved.
+    game_timer: Option<(u32, u64)>,
+    /// Whether our music is playing (tuned in, game running); the watchdog may clear it.
+    playing: bool,
+}
+
+/// Whether the game is paused: no frame time, or a game timer that has not moved for 150 ms.
+fn game_paused(s: &mut State, now: u64) -> bool {
+    let timer = native(GET_GAME_TIMER, &[])[0] as u32;
+    let frame = f32::from_bits(native(GET_FRAME_TIME, &[])[0] as u32);
+    let stalled = match s.game_timer {
+        Some((last, since)) if last == timer => now.saturating_sub(since) >= 150,
+        _ => {
+            s.game_timer = Some((timer, now));
+            false
+        }
+    };
+    frame <= 0.0 || stalled
 }
 
 /// The player's car (its handle, 2 cells), if in one.
@@ -375,6 +438,7 @@ unsafe extern "C" fn script_entered(_regs: *mut hook::Regs) {
 
 fn update_radio() {
     let now = unsafe { GetTickCount64() };
+    LAST_SCRIPT.store(now, Relaxed);
     if now.saturating_sub(LAST_CHECK.load(Relaxed)) < 100 || IN_HOOK.swap(true, Relaxed) {
         return;
     }
@@ -805,10 +869,19 @@ fn tick(s: &mut State, now: u64) {
     if ours != s.on_ours {
         s.on_ours = ours;
         log(if ours { "tuned to Own Radio: your music on" } else { "off Own Radio: your music paused" });
-        s.player.send(if ours { Command::Play } else { Command::Pause });
         if !ours {
             clear_track_text();
         }
+    }
+    let paused = game_paused(s, now);
+    if paused != s.paused {
+        s.paused = paused;
+        log(if paused { "game paused (pause menu or map): your music paused" } else { "game running again" });
+    }
+    let play = ours && !paused;
+    if play != s.playing {
+        s.playing = play;
+        s.player.send(if play { Command::Play } else { Command::Pause });
     }
     if s.on_ours {
         if let Some(c) = car {
@@ -836,8 +909,8 @@ fn tick(s: &mut State, now: u64) {
     } else if let Some(car) = s.muted.take() {
         set_radio_volume(car, 1.0);
     }
-    let front = ours && game_in_front();
-    for i in 0..2 {
+    let front = play && game_in_front();
+    for i in 0..s.keys_down.len() {
         let (code, command) = s.settings.keys[i];
         // SAFETY: a plain Win32 query.
         let down = unsafe { GetAsyncKeyState(code) } as u16 & 0x8000 != 0;
@@ -910,13 +983,48 @@ unsafe fn run_worker() -> u32 {
     player.send(Command::Pause);
     stage("music thread started (folder scan and decoding run there, never on the game's thread)");
     if let Ok(mut state) = STATE.lock() {
-        *state = Some(State { settings, player, on_ours: false, station_added: false, muted: None, keys_down: [false; 2] });
+        *state = Some(State {
+            settings,
+            player,
+            on_ours: false,
+            station_added: false,
+            muted: None,
+            keys_down: [false; 4],
+            paused: false,
+            game_timer: None,
+            playing: false,
+        });
     }
     match hook::hook_entry(game + SCRIPT_TICK, &SCRIPT_TICK_PROLOGUE, script_entered, "script hook").and_then(|p| hook::write_live(&[p])) {
         Ok(()) => stage(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1): hook placed, natives checked; startup done")),
-        Err(e) => stage(&format!("the hook was NOT placed, Own Radio stays off: {e}")),
+        Err(e) => {
+            stage(&format!("the hook was NOT placed, Own Radio stays off: {e}"));
+            return 0;
+        }
     }
+    watch_scripts();
     0
+}
+
+/// Watchdog, on this worker thread for the rest of the game: if the game stops running scripts
+/// while our music plays (paused, loading), the music is paused; the next script tick plays it
+/// again if the player is still tuned in.
+fn watch_scripts() {
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = unsafe { GetTickCount64() };
+        let last = LAST_SCRIPT.load(Relaxed);
+        if last == 0 || now.saturating_sub(last) < SCRIPT_STALL_MS {
+            continue;
+        }
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(s) = guard.as_mut().filter(|s| s.playing) {
+                s.playing = false;
+                s.player.send(Command::Pause);
+                log(&format!("game stopped running scripts for {} ms (paused or loading): your music paused", now.saturating_sub(last)));
+            }
+        }
+    }
 }
 
 /// Walks this process's memory for a mapped image whose PE header is the game's (as Mandy Love).
