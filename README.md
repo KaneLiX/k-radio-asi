@@ -1,5 +1,10 @@
 # Own Radio
 
+> **larp ASI build (`1.0.0-asi.1`):** this copy is built as `own_radio.asi` for larp's own
+> `mods\` loader, with no XInput proxy and no other loader. Install, settings and log:
+> `README-ASI.zh-CN.md`; build and tests: `BUILD-ASI.zh-CN.md`. The proxy instructions below are
+> the upstream ones and do not apply to this build.
+
 Own Radio adds a new station to the GTA VI in-car radio wheel. When you tune to it, the game mutes that station’s built-in audio and plays music files from a folder on your PC inside the game process (Windows Media Foundation). Nothing else opens.
 
 **Target build:** `game_scarlett_master.exe` version **1.0.2.1** (Xbox build used on PC runners such as LarpCity).

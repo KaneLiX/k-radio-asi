@@ -1,12 +1,14 @@
 [package]
 name = "own-radio"
-version = "1.0.0"
+version = "1.0.0-asi.1"
 edition = "2021"
-description = "Own Radio: your own music files as the car radio in GTA VI, a standalone DLL"
+description = "Own Radio: your own music files as the car radio in GTA VI, a standalone ASI for larp's mods folder"
 license = "GPL-3.0-or-later"
 publish = false
 
 [lib]
+# Built as own_radio.dll, shipped renamed to own_radio.asi (build-asi.ps1).
+name = "own_radio"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -18,7 +20,7 @@ windows = { version = "0.58", features = [
     "Media_Core", "Media_Playback", "Storage", "Storage_FileProperties", "Storage_Streams",
     "Win32_System_WinRT",
 ] }
-# Win32: the proxy, the game's image and the hook (lib.rs, hook.rs, mem.rs, as in Mandy Love).
+# Win32: the game's image and the hook (lib.rs, hook.rs, mem.rs, as in Mandy Love).
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",

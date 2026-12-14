@@ -71,11 +71,21 @@ impl Player {
     }
 }
 
+/// The scan stops after this many tracks or this long (a huge folder, a slow network drive or a
+/// junction loop): only the music thread waits on it, never the game.
+const SCAN_MAX_FILES: usize = 100_000;
+const SCAN_MAX_TIME: Duration = Duration::from_secs(60);
+
 /// Every music file under `folder`, sorted by path.
-fn scan(folder: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+fn scan(folder: &Path, say: &dyn Fn(String)) -> Vec<PathBuf> {
+    let started = std::time::Instant::now();
+    let mut found: Vec<PathBuf> = Vec::new();
     let mut dirs = vec![folder.to_path_buf()];
     while let Some(dir) = dirs.pop() {
+        if found.len() >= SCAN_MAX_FILES || started.elapsed() >= SCAN_MAX_TIME {
+            say(format!("audio: folder scan stopped at {} tracks after {} ms (limit {SCAN_MAX_FILES} tracks / {} s)", found.len(), started.elapsed().as_millis(), SCAN_MAX_TIME.as_secs()));
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -129,6 +139,8 @@ fn load(player: &MediaPlayer, path: &Path) -> windows::core::Result<(String, Str
 }
 
 fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: impl Fn(String)) {
+    let thread_started = std::time::Instant::now();
+    let mut first_cue_logged = false;
     // SAFETY: this thread's own apartment, for the WinRT calls below.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let player = match MediaPlayer::new() {
@@ -162,7 +174,8 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
         };
         // The folder is read again each time music starts with none loaded (files may be added).
         if songs.is_empty() || (!loaded && matches!(command, Command::Play)) {
-            songs = scan(&library.folder);
+            let scan_started = std::time::Instant::now();
+            songs = scan(&library.folder, &say);
             if library.shuffle {
                 shuffle(&mut songs);
             }
@@ -170,7 +183,7 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
             if songs.is_empty() {
                 say(format!("audio: no supported tracks in {}", library.folder.display()));
             } else if !loaded {
-                say(format!("audio: {} local tracks found", songs.len()));
+                say(format!("audio: {} local tracks found in {} ms", songs.len(), scan_started.elapsed().as_millis()));
             }
         }
         if songs.is_empty() {
@@ -192,6 +205,10 @@ fn run(library: Library, rx: Receiver<Command>, ended: Sender<Command>, say: imp
                     Ok(details) => {
                         loaded = true;
                         *now_slot().lock().unwrap_or_else(|e| e.into_inner()) = details;
+                        if !first_cue_logged {
+                            first_cue_logged = true;
+                            say(format!("audio: first track cued {} ms after the music thread started", thread_started.elapsed().as_millis()));
+                        }
                         break;
                     }
                     Err(e) => {
@@ -234,5 +251,80 @@ mod tests {
         assert_eq!(track_details(path, "Tagged artist", "L\u{2019}histoire"), ("Tagged artist".into(), "L'histoire".into()));
         assert_eq!(track_details(path, "", "FFFF - Caballero ft O\u{2019}Neil"), ("Caballero ft O'Neil".into(), "FFFF".into()));
         assert_eq!(track_details(path, "", "Tagged title"), ("Caballero ft O'Neil".into(), "Tagged title".into()));
+    }
+
+    #[test]
+    fn scan_finds_music_in_subfolders_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("own_radio_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["a.mp3", "b.FLAC", "c.wav", "notes.txt", "cover.png", "sub/d.Mp3"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = scan(&dir, &|_| {});
+        let names: Vec<String> = found.iter().map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["a.mp3", "b.FLAC", "c.wav", "sub/d.Mp3"]);
+    }
+
+    fn wait_for(what: &str, ok: impl Fn(&(String, String)) -> bool) -> (String, String) {
+        for _ in 0..100 {
+            let now = now_playing();
+            if ok(&now) {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{what}: nothing after 10 s");
+    }
+
+    /// Real files through Windows' media engine, as in the game. Set OWN_RADIO_TEST_MUSIC to a
+    /// folder holding at least one .mp3, one .flac and one .wav, then run
+    /// `cargo test --release -- --ignored --nocapture`. It plays a few seconds of sound.
+    #[test]
+    #[ignore]
+    fn opens_mp3_flac_wav_and_steps_through_them() {
+        let folder = PathBuf::from(std::env::var_os("OWN_RADIO_TEST_MUSIC").expect("set OWN_RADIO_TEST_MUSIC to a folder of test tracks"));
+        let files = scan(&folder, &|line| println!("{line}"));
+        assert!(!files.is_empty(), "no supported tracks in {}", folder.display());
+        // SAFETY: this test thread's own apartment.
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let player = MediaPlayer::new().expect("Windows' media player");
+        for ext in ["mp3", "flac", "wav"] {
+            let path = files
+                .iter()
+                .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+                .unwrap_or_else(|| panic!("no .{ext} file in {}", folder.display()));
+            let (artist, title) = load(&player, path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let session = player.PlaybackSession().expect("playback session");
+            let mut ticks = 0i64;
+            for _ in 0..100 {
+                ticks = session.NaturalDuration().map(|d| d.Duration).unwrap_or(0);
+                if ticks > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!(".{ext}: {} -> artist {artist:?}, title {title:?}, {} s", path.display(), ticks / 10_000_000);
+            assert!(ticks > 0, "{}: Windows could not open it", path.display());
+        }
+        drop(player);
+
+        // The station's own player: cue (paused), play, next, previous, pause; volume 20 %.
+        let player = Player::start(Library { folder: folder.clone(), shuffle: true, volume: 0.2 }, |line| println!("{line}"));
+        player.send(Command::Pause);
+        let first = wait_for("first track cued", |t: &(String, String)| !t.0.is_empty() || !t.1.is_empty());
+        player.send(Command::Play);
+        std::thread::sleep(Duration::from_secs(2));
+        player.send(Command::Next);
+        std::thread::sleep(Duration::from_secs(2));
+        let second = now_playing();
+        player.send(Command::Previous);
+        let back = wait_for("back to the first track", |t: &(String, String)| *t == first);
+        player.send(Command::Pause);
+        println!("first {first:?}; after Next {second:?}; after Previous {back:?}");
+        if files.len() > 1 && second == first {
+            println!("note: Next showed the same artist/title (two files with the same tags?)");
+        }
     }
 }

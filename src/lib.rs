@@ -1,8 +1,11 @@
 //! Own Radio adds a station for local music to the GTA VI radio wheel.
+//!
+//! This build is a standalone `.asi` for larp's own mod loader (`<larp-root>\mods\own_radio.asi`,
+//! loaded with `LoadLibraryW` before larp maps the game): no XInput proxy, no exports, no other
+//! loader. Settings, log and logo live beside the `.asi`.
 
 #![allow(non_snake_case, static_mut_refs, clippy::missing_safety_doc)]
 
-mod exports;
 mod hook;
 mod logo;
 mod logo_png;
@@ -21,9 +24,9 @@ use std::time::Duration;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HMODULE, SYSTEMTIME, TRUE};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
-use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW, GetTickCount64};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateMutexW, CreateThread, GetCurrentProcess, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -62,8 +65,21 @@ const NATIVES: [(u64, usize); 8] = [
     FIND_ENTITY_RADIO_ARTIST_TEXT,
 ];
 
+/// How long the worker waits for the game's image. larp loads `mods\` before it maps the game,
+/// so the wait starts earlier than it did for the XInput proxy.
+const GAME_WAIT_MS: u64 = 10 * 60 * 1000;
+/// How long the game's code may take to look as this build has it (3 s steady).
+const CODE_WAIT_MS: u64 = 5 * 60 * 1000;
+const POLL_MS: u64 = 250;
+/// A script tick of ours slower than this is logged (the game's thread waits on it).
+const SLOW_TICK_MS: u128 = 20;
+
 static SELF_PATH: OnceLock<PathBuf> = OnceLock::new();
-static mut AS_PROXY: bool = false;
+/// GetTickCount64 when the loader called us: the origin of the `[+N ms]` timings in the log.
+static START: AtomicU64 = AtomicU64::new(0);
+static FIRST_TICK: AtomicBool = AtomicBool::new(false);
+static SLOW_TICKS: AtomicU64 = AtomicU64::new(0);
+static OTHER_BUILD_LOGGED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static IN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -89,49 +105,55 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *
 
 unsafe fn attach(module: HMODULE, reason: u32) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
+        START.store(GetTickCount64(), Relaxed);
         DisableThreadLibraryCalls(module);
-        let path = module_path(module);
-        let as_proxy = path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("xinput1_4.dll"));
-        let _ = SELF_PATH.set(path);
-        AS_PROXY = as_proxy;
-        if as_proxy {
-            // The host may call XInput before any thread of ours runs: the real functions first.
-            bind_real();
-        }
+        let _ = SELF_PATH.set(module_path(module));
         let name: Vec<u16> = format!("Local\\OwnRadio-{}", GetCurrentProcessId()).encode_utf16().chain([0]).collect();
         let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            log("another copy of Own Radio is already running in this game: this one stays off");
+            log("another copy of Own Radio is already running in this game (an old xinput1_4.dll or a second .asi?): this one stays off");
             return TRUE;
         }
-        // The thread starts once the loader lock is released.
+        // Nothing else under the loader lock: the thread starts once larp's LoadLibraryW returns.
         CreateThread(std::ptr::null(), 0, Some(worker), std::ptr::null(), 0, std::ptr::null_mut());
     }
     TRUE
 }
 
-/// Fills `exports::SLOTS` from Windows' own xinput1_4.dll, by full path (so not this DLL again).
-unsafe fn bind_real() {
-    let mut dir = [0u16; 260];
-    let n = GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) as usize;
-    if n == 0 || n >= dir.len() {
-        return;
+/// Milliseconds since the loader called us.
+fn since_start() -> u64 {
+    // SAFETY: a plain Win32 query.
+    let now = unsafe { GetTickCount64() };
+    now.saturating_sub(START.load(Relaxed))
+}
+
+/// A log line with the time since the loader called us, for the startup stages.
+pub(crate) fn stage(what: &str) {
+    log(&format!("[+{} ms] {what}", since_start()));
+}
+
+/// Version and environment checks, logged once at start: where the .asi sits, larp's BUILD.txt
+/// (when the .asi is in `<larp-root>\mods`), and an old proxy copy beside the host.
+fn log_environment() {
+    let Some(me) = SELF_PATH.get() else { return };
+    let in_mods = me.parent().and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("mods"));
+    if !in_mods {
+        log("loader: this file is not in a folder named mods; larp loads mods\\*.asi only");
     }
-    let mut path: Vec<u16> = dir[..n].to_vec();
-    path.extend("\\xinput1_4.dll".encode_utf16());
-    path.push(0);
-    let real = LoadLibraryW(path.as_ptr());
-    if real.is_null() {
-        return;
+    let build = me
+        .parent()
+        .and_then(|mods| mods.parent())
+        .and_then(|root| std::fs::read(root.join("BUILD.txt")).ok())
+        .and_then(|b| String::from_utf8_lossy(&b[..b.len().min(512)]).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned));
+    match build {
+        Some(line) => log(&format!("version check: larp {line}")),
+        None => log("version check: no BUILD.txt beside the mods folder, larp's version unknown"),
     }
-    for (i, (name, ordinal)) in exports::EXPORTS.iter().enumerate() {
-        let proc = if name.is_empty() {
-            GetProcAddress(real, *ordinal as usize as *const u8)
-        } else {
-            let z: Vec<u8> = name.bytes().chain([0]).collect();
-            GetProcAddress(real, z.as_ptr())
-        };
-        exports::SLOTS[i] = proc.map_or(0, |f| f as usize);
+    if let Some(dir) = module_path(std::ptr::null_mut()).parent() {
+        let proxy = dir.join("xinput1_4.dll");
+        if proxy.is_file() {
+            log(&format!("warning: {} exists; if it is the old Own Radio proxy, remove it (only one copy runs)", proxy.display()));
+        }
     }
 }
 
@@ -364,9 +386,20 @@ fn update_radio() {
     }
     let _reset = ResetHook;
     LAST_CHECK.store(now, Relaxed);
+    if !FIRST_TICK.swap(true, Relaxed) {
+        stage("first script tick: the game runs its scripts");
+    }
+    let started = std::time::Instant::now();
     if let Ok(mut guard) = STATE.try_lock() {
         if let Some(s) = guard.as_mut() {
             tick(s, now);
+        }
+    }
+    let took = started.elapsed().as_millis();
+    if took > SLOW_TICK_MS {
+        let n = SLOW_TICKS.fetch_add(1, Relaxed) + 1;
+        if n <= 5 || n % 100 == 0 {
+            log(&format!("slow tick: {took} ms on the game's thread ({n} so far)"));
         }
     }
 }
@@ -756,6 +789,7 @@ fn tick(s: &mut State, now: u64) {
                 && mem::u32(e + 0x840).is_some_and(|count| (1..256).contains(&count))
             {
                 s.station_added = true;
+                stage("radio wheel ready: adding the station");
                 add_info_entry(e);
                 create_clone(base);
             }
@@ -823,62 +857,50 @@ unsafe fn run_worker() -> u32 {
             let _ = std::fs::remove_file(&path);
         }
     }
-    let how = if AS_PROXY {
-        let bound = exports::SLOTS.iter().filter(|&&s| s != 0).count();
-        format!("as xinput1_4.dll ({bound} of {} XInput functions passed on)", exports::COUNT)
-    } else {
-        "under another name".to_string()
-    };
-    log(&format!("Own Radio {VERSION} loaded {how}; host {} (pid {})", module_path(std::ptr::null_mut()).display(), GetCurrentProcessId()));
-
-    if AS_PROXY {
-        let missing = exports::SLOTS.iter().filter(|&&slot| slot == 0).count();
-        if missing != 0 {
-            log(&format!("XInput: {missing} unresolved exports; missing calls return ERROR_DEVICE_NOT_CONNECTED"));
-        }
-        if missing == exports::COUNT {
-            log("XInput: System32 xinput1_4.dll unavailable; Own Radio stays off");
-            return 0;
-        }
-    }
+    let me = SELF_PATH.get().map(|p| p.display().to_string()).unwrap_or_default();
+    stage(&format!("Own Radio {VERSION} (standalone ASI) loaded from {me}; host {} (pid {})", module_path(std::ptr::null_mut()).display(), GetCurrentProcessId()));
+    log_environment();
 
     let mut settings = load_settings();
+    stage(&format!("settings read: music folder {}, shuffle {}, volume {:.0}", settings.library.folder.display(), if settings.library.shuffle { "on" } else { "off" }, settings.library.volume * 100.0));
     let mut name = settings.station_name.as_bytes().to_vec();
     name.push(0);
     let _ = NAME_TEXT.set(name.into_boxed_slice());
     let logo_file = SELF_PATH.get().and_then(|path| path.parent()).unwrap_or_else(|| std::path::Path::new(".")).join(&settings.logo_file);
 
-    // The game's image: looked for every 0.25 s for up to five minutes, then its code for 3 s
-    // steady (the runtime may still be setting it up).
+    // The game's image: looked for every 0.25 s (larp maps it after it has loaded mods\), then its
+    // code for 3 s steady (the runtime may still be setting it up).
+    stage("waiting for the game's image");
     let mut game = 0usize;
-    for _ in 0..1200 {
+    for _ in 0..GAME_WAIT_MS / POLL_MS {
         if let Some(base) = find_game() {
             game = base;
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    if game != 0 {
-        // N24: at once, before the code check: the game asks for its DirectStorage factory early (N23: < 3.7 s).
-        let custom = (!settings.logo_file.as_os_str().is_empty()).then_some(logo_file.as_path());
-        logo::install(game, custom);
+        std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     if game == 0 {
-        log("game NOT found within five minutes (another game version?): Own Radio stays off");
+        stage(&format!("game NOT found within {} minutes (another game version?): Own Radio stays off", GAME_WAIT_MS / 60_000));
         return 0;
     }
+    stage(&format!("version check: game_scarlett_master.exe 1.0.2.1 found at 0x{game:X} (PE timestamp 0x{GAME_TIMESTAMP:08X}, image 0x{GAME_SIZE_OF_IMAGE:08X})"));
+    // N24: at once, before the code check: the game asks for its DirectStorage factory early (N23: < 3.7 s).
+    let custom = (!settings.logo_file.as_os_str().is_empty()).then_some(logo_file.as_path());
+    logo::install(game, custom);
+    stage("logo step done");
     let mut steady = 0;
-    for _ in 0..1200 {
+    for _ in 0..CODE_WAIT_MS / POLL_MS {
         steady = if code_ready(game) { steady + 1 } else { 0 };
         if steady >= 12 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     if steady < 12 {
-        log("the game's code never looked as this build has it: Own Radio stays off");
+        stage(&format!("the game's code never looked as this build has it within {} minutes: Own Radio stays off", CODE_WAIT_MS / 60_000));
         return 0;
     }
+    stage("game code checked (hook sites, text calls, natives)");
     BASE.store(game, Relaxed);
     place_track_key_hooks(game);
     place_name_hook(game);
@@ -886,12 +908,13 @@ unsafe fn run_worker() -> u32 {
     let player = Player::start(library, |text| log(&text));
     // N13: the first song cued at once, paused, so its title and artist are ready before any tuning.
     player.send(Command::Pause);
+    stage("music thread started (folder scan and decoding run there, never on the game's thread)");
     if let Ok(mut state) = STATE.lock() {
         *state = Some(State { settings, player, on_ours: false, station_added: false, muted: None, keys_down: [false; 2] });
     }
     match hook::hook_entry(game + SCRIPT_TICK, &SCRIPT_TICK_PROLOGUE, script_entered, "script hook").and_then(|p| hook::write_live(&[p])) {
-        Ok(()) => log(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1): hook placed, natives checked")),
-        Err(e) => log(&format!("the hook was NOT placed, Own Radio stays off: {e}")),
+        Ok(()) => stage(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1): hook placed, natives checked; startup done")),
+        Err(e) => stage(&format!("the hook was NOT placed, Own Radio stays off: {e}")),
     }
     0
 }
@@ -907,11 +930,23 @@ unsafe fn find_game() -> Option<usize> {
         }
         let base = info.BaseAddress as usize;
         let size = info.RegionSize;
-        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 && is_game_header(process, base) {
-            let mut found = [0u8; 19];
-            // A copy of the file has the same header: only the mapped image has the code in place.
-            if mem::bytes(base + SCRIPT_TICK, &mut found) && found == SCRIPT_TICK_PROLOGUE {
-                return Some(base);
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 {
+            match image_header(process, base) {
+                Some(header) if header == (GAME_MACHINE, GAME_TIMESTAMP, GAME_SIZE_OF_IMAGE) => {
+                    let mut found = [0u8; 19];
+                    // A copy of the file has the same header: only the mapped image has the code in place.
+                    if mem::bytes(base + SCRIPT_TICK, &mut found) && found == SCRIPT_TICK_PROLOGUE {
+                        return Some(base);
+                    }
+                }
+                // Version check: an x64 image as large as the game's, but of another build.
+                Some((GAME_MACHINE, stamp, image)) if image >= OTHER_BUILD_MIN_IMAGE && !OTHER_BUILD_LOGGED.swap(true, Relaxed) => {
+                    log(&format!(
+                        "version check: a {} MiB x64 image at 0x{base:X} has PE timestamp 0x{stamp:08X}, not 1.0.2.1's 0x{GAME_TIMESTAMP:08X}; if it is the game, this build of Own Radio does not support it and stays off",
+                        image >> 20
+                    ));
+                }
+                _ => {}
             }
         }
         let next = base.saturating_add(size);
@@ -923,19 +958,24 @@ unsafe fn find_game() -> Option<usize> {
     None
 }
 
-unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
+/// Images at least this large are reported by the version check when they are not the game's
+/// build (the game's is 176 MiB; larp.exe and the DLSS/FSR DLLs are far smaller).
+const OTHER_BUILD_MIN_IMAGE: u32 = 0x0A00_0000;
+
+/// (machine, PE timestamp, SizeOfImage) of the image whose header is at `base`, if there is one.
+unsafe fn image_header(process: *mut c_void, base: usize) -> Option<(u16, u32, u32)> {
     let mut h = [0u8; 0x400];
     let mut read = 0usize;
     if ReadProcessMemory(process, base as *const c_void, h.as_mut_ptr().cast(), h.len(), &mut read) == 0 || read != h.len() || &h[..2] != b"MZ" {
-        return false;
+        return None;
     }
     let pe = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as usize;
     if pe + 24 + 60 > h.len() || &h[pe..pe + 4] != b"PE\0\0" {
-        return false;
+        return None;
     }
     let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && u32_at(pe + 24 + 56) == GAME_SIZE_OF_IMAGE
+    Some((u16_at(pe + 4), u32_at(pe + 8), u32_at(pe + 24 + 56)))
 }
 
 #[cfg(test)]

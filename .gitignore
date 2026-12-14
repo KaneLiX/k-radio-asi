@@ -4,3 +4,5 @@ tools/scratch/
 *.pdb
 *.log
 *.dmp
+dist/
+*.asi
