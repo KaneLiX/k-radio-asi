@@ -1,6 +1,6 @@
 # Own Radio
 
-> **larp ASI build (`1.0.0-asi.1`):** this copy is built as `own_radio.asi` for larp's own
+> **K Radio, larp ASI build (`1.0.0-asi.3`):** this fork is built as `k_radio.asi` for larp's own
 > `mods\` loader, with no XInput proxy and no other loader. Install, settings and log:
 > `README-ASI.zh-CN.md`; build and tests: `BUILD-ASI.zh-CN.md`. The proxy instructions below are
 > the upstream ones and do not apply to this build.

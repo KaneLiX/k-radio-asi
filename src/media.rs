@@ -1,4 +1,4 @@
-//! The music: played by Own Radio itself, inside the game's process, from a folder of your
+//! The music: played by K Radio itself, inside the game's process, from a folder of your
 //! own files (MP3, M4A/AAC, FLAC, WAV, WMA), with Windows' own media player engine
 //! (Windows.Media.Playback.MediaPlayer). No other app is opened. On a thread of its own so the
 //! game's frame never waits on it.
@@ -45,7 +45,7 @@ pub enum Command {
     Previous,
     /// The song ended (from the player's own event).
     Ended,
-    /// Our volume up or down by 5 (of 100), saved to own_radio.ini.
+    /// Our volume up or down by 5 (of 100), saved to k_radio.ini.
     VolumeUp,
     VolumeDown,
 }

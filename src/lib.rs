@@ -1,6 +1,6 @@
-//! Own Radio adds a station for local music to the GTA VI radio wheel.
+//! K Radio adds a station for local music to the GTA VI radio wheel.
 //!
-//! This build is a standalone `.asi` for larp's own mod loader (`<larp-root>\mods\own_radio.asi`,
+//! This build is a standalone `.asi` for larp's own mod loader (`<larp-root>\mods\k_radio.asi`,
 //! loaded with `LoadLibraryW` before larp maps the game): no XInput proxy, no exports, no other
 //! loader. Settings, log and logo live beside the `.asi`.
 
@@ -119,10 +119,11 @@ unsafe fn attach(module: HMODULE, reason: u32) -> BOOL {
         START.store(GetTickCount64(), Relaxed);
         DisableThreadLibraryCalls(module);
         let _ = SELF_PATH.set(module_path(module));
+        // The same name as Own Radio, the original: an old own_radio.asi and this one never both run.
         let name: Vec<u16> = format!("Local\\OwnRadio-{}", GetCurrentProcessId()).encode_utf16().chain([0]).collect();
         let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            log("another copy of Own Radio is already running in this game (an old xinput1_4.dll or a second .asi?): this one stays off");
+            log("another copy of K Radio is already running in this game (an old own_radio.asi, xinput1_4.dll or a second .asi?): this one stays off");
             return TRUE;
         }
         // Nothing else under the loader lock: the thread starts once larp's LoadLibraryW returns.
@@ -160,6 +161,10 @@ fn log_environment() {
         Some(line) => log(&format!("version check: larp {line}")),
         None => log("version check: no BUILD.txt beside the mods folder, larp's version unknown"),
     }
+    let old = me.with_file_name("own_radio.asi");
+    if old.is_file() {
+        log(&format!("warning: {} (the old name) is still here; remove it, only one copy runs", old.display()));
+    }
     if let Some(dir) = module_path(std::ptr::null_mut()).parent() {
         let proxy = dir.join("xinput1_4.dll");
         if proxy.is_file() {
@@ -183,7 +188,7 @@ pub(crate) fn log(line: &str) {
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
     // SAFETY: a struct of ours.
     unsafe { GetLocalTime(&mut t) };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_file_name("own_radio.log")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_file_name("k_radio.log")) {
         let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}  {line}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     }
 }
@@ -248,15 +253,26 @@ fn load_settings() -> Settings {
         station_name: "CLAUDE RADIO FM".into(),
         logo_file: "logo.png".into(),
     };
-    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.ini")) else { return settings };
+    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("k_radio.ini")) else { return settings };
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let _ = std::fs::write(&path, DEFAULT_INI);
-            DEFAULT_INI.to_string()
+            // Settings of the old name (own_radio.ini) are carried over once.
+            let old = path.with_file_name("own_radio.ini");
+            match std::fs::read_to_string(&old) {
+                Ok(t) => {
+                    let _ = std::fs::write(&path, &t);
+                    log(&format!("settings: copied {} to k_radio.ini", old.display()));
+                    t
+                }
+                Err(_) => {
+                    let _ = std::fs::write(&path, DEFAULT_INI);
+                    DEFAULT_INI.to_string()
+                }
+            }
         }
         Err(error) => {
-            log(&format!("settings: could not read own_radio.ini ({error}); using defaults"));
+            log(&format!("settings: could not read k_radio.ini ({error}); using defaults"));
             return settings;
         }
     };
@@ -292,10 +308,10 @@ fn load_settings() -> Settings {
     settings
 }
 
-/// Writes `volume` (0.0 to 1.0) back to own_radio.ini, so a level set with the keys stays.
+/// Writes `volume` (0.0 to 1.0) back to k_radio.ini, so a level set with the keys stays.
 /// Called from the music thread, never the game's.
 pub(crate) fn save_volume(volume: f64) {
-    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.ini")) else { return };
+    let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("k_radio.ini")) else { return };
     let Ok(text) = std::fs::read_to_string(&path) else { return };
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let value = (volume * 100.0).round() as i64;
@@ -558,7 +574,7 @@ static NAME_CHECKED: AtomicBool = AtomicBool::new(false);
 static NAME_COLLISION: AtomicBool = AtomicBool::new(false);
 static NAME_NO_TRACKER_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Car HUD title/artist: keys from the game's natives while Own Radio is tuned in; text from the file name.
+/// Car HUD title/artist: keys from the game's natives while K Radio is tuned in; text from the file name.
 struct TrackTextHook {
     station_hash: u32,
     song_key: u32,
@@ -868,7 +884,7 @@ fn tick(s: &mut State, now: u64) {
     CAR_NOW[1].store(c.1, Relaxed);
     if ours != s.on_ours {
         s.on_ours = ours;
-        log(if ours { "tuned to Own Radio: your music on" } else { "off Own Radio: your music paused" });
+        log(if ours { "tuned to K Radio: your music on" } else { "off K Radio: your music paused" });
         if !ours {
             clear_track_text();
         }
@@ -925,13 +941,13 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
 }
 
 unsafe fn run_worker() -> u32 {
-    if let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("own_radio.log")) {
+    if let Some(path) = SELF_PATH.get().map(|p| p.with_file_name("k_radio.log")) {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
             let _ = std::fs::remove_file(&path);
         }
     }
     let me = SELF_PATH.get().map(|p| p.display().to_string()).unwrap_or_default();
-    stage(&format!("Own Radio {VERSION} (standalone ASI) loaded from {me}; host {} (pid {})", module_path(std::ptr::null_mut()).display(), GetCurrentProcessId()));
+    stage(&format!("K Radio {VERSION} (standalone ASI) loaded from {me}; host {} (pid {})", module_path(std::ptr::null_mut()).display(), GetCurrentProcessId()));
     log_environment();
 
     let mut settings = load_settings();
@@ -953,7 +969,7 @@ unsafe fn run_worker() -> u32 {
         std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     if game == 0 {
-        stage(&format!("game NOT found within {} minutes (another game version?): Own Radio stays off", GAME_WAIT_MS / 60_000));
+        stage(&format!("game NOT found within {} minutes (another game version?): K Radio stays off", GAME_WAIT_MS / 60_000));
         return 0;
     }
     stage(&format!("version check: game_scarlett_master.exe 1.0.2.1 found at 0x{game:X} (PE timestamp 0x{GAME_TIMESTAMP:08X}, image 0x{GAME_SIZE_OF_IMAGE:08X})"));
@@ -970,7 +986,7 @@ unsafe fn run_worker() -> u32 {
         std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     if steady < 12 {
-        stage(&format!("the game's code never looked as this build has it within {} minutes: Own Radio stays off", CODE_WAIT_MS / 60_000));
+        stage(&format!("the game's code never looked as this build has it within {} minutes: K Radio stays off", CODE_WAIT_MS / 60_000));
         return 0;
     }
     stage("game code checked (hook sites, text calls, natives)");
@@ -998,7 +1014,7 @@ unsafe fn run_worker() -> u32 {
     match hook::hook_entry(game + SCRIPT_TICK, &SCRIPT_TICK_PROLOGUE, script_entered, "script hook").and_then(|p| hook::write_live(&[p])) {
         Ok(()) => stage(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1): hook placed, natives checked; startup done")),
         Err(e) => {
-            stage(&format!("the hook was NOT placed, Own Radio stays off: {e}"));
+            stage(&format!("the hook was NOT placed, K Radio stays off: {e}"));
             return 0;
         }
     }
@@ -1050,7 +1066,7 @@ unsafe fn find_game() -> Option<usize> {
                 // Version check: an x64 image as large as the game's, but of another build.
                 Some((GAME_MACHINE, stamp, image)) if image >= OTHER_BUILD_MIN_IMAGE && !OTHER_BUILD_LOGGED.swap(true, Relaxed) => {
                     log(&format!(
-                        "version check: a {} MiB x64 image at 0x{base:X} has PE timestamp 0x{stamp:08X}, not 1.0.2.1's 0x{GAME_TIMESTAMP:08X}; if it is the game, this build of Own Radio does not support it and stays off",
+                        "version check: a {} MiB x64 image at 0x{base:X} has PE timestamp 0x{stamp:08X}, not 1.0.2.1's 0x{GAME_TIMESTAMP:08X}; if it is the game, this build of K Radio does not support it and stays off",
                         image >> 20
                     ));
                 }

@@ -1,4 +1,4 @@
-# Builds own_radio.asi on a GitHub Windows runner: unit tests, the larp-style loader test and the
+# Builds k_radio.asi on a GitHub Windows runner: unit tests, the larp-style loader test and the
 # release package (build-asi.ps1). The package is uploaded as the run's artifact. Nothing is
 # installed anywhere; the real-music test (-Music) needs local files and is not run here.
 name: build-asi
@@ -42,7 +42,7 @@ jobs:
       - name: Upload the release package
         uses: actions/upload-artifact@v4
         with:
-          name: own-radio-asi
+          name: k-radio-asi
           path: dist/
           if-no-files-found: error
 
@@ -61,5 +61,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -q -m "own_radio.asi package built from $sha"
+          git commit -q -m "k_radio.asi package built from $sha"
           git push -q -f "https://x-access-token:$env:TOKEN@github.com/${{ github.repository }}.git" release-build

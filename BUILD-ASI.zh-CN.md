@@ -29,11 +29,11 @@ powershell -ExecutionPolicy Bypass -File .\build-asi.ps1
 
 脚本按顺序做这些事：
 1. `cargo test --release --locked`：运行单元测试。包括电台名长度截断、回调里 panic 不会让游戏崩溃、台标贴图重排、文件名解析歌手和歌名、音乐扫描只收 mp3/flac/wav 等文件（含子文件夹）。
-2. `cargo build --release --locked`：编译出 `target\release\own_radio.dll`。
-3. **加载测试** `examples\load_asi.rs`：把 dll 改名为 `own_radio.asi`，放进 `%TEMP%` 里新建的 `mods` 临时文件夹，然后像 larp 的 mod 加载器一样用 `LoadLibraryW` 加载它。依次检查：
+2. `cargo build --release --locked`：编译出 `target\release\k_radio.dll`。
+3. **加载测试** `examples\load_asi.rs`：把 dll 改名为 `k_radio.asi`，放进 `%TEMP%` 里新建的 `mods` 临时文件夹，然后像 larp 的 mod 加载器一样用 `LoadLibraryW` 加载它。依次检查：
    - `LoadLibraryW` 在 2 秒内返回，不会卡住 larp；
    - 没有任何 `XInput*` 导出函数，说明代理已经去掉；
-   - `.asi` 旁边生成了 `own_radio.log` 和 `own_radio.ini`；
+   - `.asi` 旁边生成了 `k_radio.log` 和 `k_radio.ini`；
    - 日志里有 `[+N ms]` 耗时、`version check`、`settings read`、`waiting for the game's image`；
    - 再加载一份改了名的副本时，第二份会自己关掉（`another copy ... stays off`）；
    - 测试进程不是游戏，所以日志里不能出现 `found at 0x`。
@@ -51,18 +51,18 @@ powershell -ExecutionPolicy Bypass -File .\build-asi.ps1 -Music D:\测试音乐
 
 这一步会以 20% 音量放几秒声音。
 
-**成功的标志：** 最后一行显示 `==== done`，并打印出发布包路径和 `own_radio.asi` 的 SHA256。
+**成功的标志：** 最后一行显示 `==== done`，并打印出发布包路径和 `k_radio.asi` 的 SHA256。
 
 ## 第 3 步：产物
 
 ```
-dist\own-radio-asi-1.0.0-asi.1\
-    mods\own_radio.asi      ← 插件本体
-    mods\own_radio.ini      ← 配置模板
+dist\k-radio-asi-1.0.0-asi.3\
+    mods\k_radio.asi      ← 插件本体
+    mods\k_radio.ini      ← 配置模板
     README-ASI.zh-CN.md     ← 安装、配置、日志说明
     README.md, LICENSE, SHA256SUMS.txt
-dist\own-radio-asi-1.0.0-asi.1.zip
-dist\own-radio-asi-1.0.0-asi.1-source.zip   ← GPL 要求附带的对应源码
+dist\k-radio-asi-1.0.0-asi.3.zip
+dist\k-radio-asi-1.0.0-asi.3-source.zip   ← GPL 要求附带的对应源码
 ```
 
 ## 第 4 步：游戏内测试（用户自己决定何时做）
@@ -70,7 +70,7 @@ dist\own-radio-asi-1.0.0-asi.1-source.zip   ← GPL 要求附带的对应源码
 自动测试覆盖不到真实游戏里的部分：挂钩、轮盘加台、台标、静音原电台、热键。这些只能进游戏验证：
 1. 关闭 larp，把 `dist\...\mods\` 里的两个文件复制到 `E:\GTA6\Larp\mods\`。
 2. 启动游戏，上车，打开电台轮盘，找到新加的电台并切过去。听到本地音乐，按 PageUp / PageDown 能切歌。
-3. 打开 `E:\GTA6\Larp\mods\own_radio.log`，对照 `README-ASI.zh-CN.md` 里的「正常启动的顺序」检查。
+3. 打开 `E:\GTA6\Larp\mods\k_radio.log`，对照 `README-ASI.zh-CN.md` 里的「正常启动的顺序」检查。
 
 ---
 
@@ -82,8 +82,8 @@ dist\own-radio-asi-1.0.0-asi.1-source.zip   ← GPL 要求附带的对应源码
 | `src/lib.rs` | 删掉 `AS_PROXY`、`bind_real()`（加载系统 xinput1_4.dll 并转发）和代理相关的检查。新增：`[+N ms]` 启动阶段耗时日志；larp 版本（`BUILD.txt`）和游戏版本检查日志；发现其他版本的游戏镜像时写日志；等待游戏的超时从 5 分钟改为 10 分钟（因为 .asi 比原先的代理加载得更早），等待代码就绪仍为 5 分钟，两者都改成命名常量；游戏线程上每帧超过 20 ms 写日志；如果 `larp.exe` 旁边还有旧的 `xinput1_4.dll` 就提示 |
 | `src/media.rs` | 音乐扫描增加上限（10 万首或 60 秒），记录扫描耗时和第一首准备好的耗时；新增两个测试 |
 | `examples/load_asi.rs` | 新增：模拟 larp 加载器的测试程序 |
-| `Cargo.toml` / `Cargo.lock` | 版本改为 `1.0.0-asi.1`，库名固定为 `own_radio` |
-| `release/own_radio.ini` | 注释里的 `xinput1_4.dll` 改成 `own_radio.asi` |
+| `Cargo.toml` / `Cargo.lock` | 版本改为 `1.0.0-asi.3`，库名改为 `k_radio`（K Radio，基于 Own Radio）；旧的 `own_radio.ini` 第一次启动时自动复制为 `k_radio.ini` |
+| `release/k_radio.ini` | 注释里的 `xinput1_4.dll` 改成 `k_radio.asi` |
 
 **没有改动的部分：**
 - `hook.rs`：挂钩方式不变，写入时挂起其他线程，并确认没有线程正停在被改的指令上；

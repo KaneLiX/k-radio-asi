@@ -70,8 +70,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "own-radio"
-version = "1.0.0-asi.2"
+name = "k-radio"
+version = "1.0.0-asi.3"
 dependencies = [
  "png",
  "windows",

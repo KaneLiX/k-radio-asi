@@ -1,14 +1,14 @@
 [package]
-name = "own-radio"
-version = "1.0.0-asi.2"
+name = "k-radio"
+version = "1.0.0-asi.3"
 edition = "2021"
-description = "Own Radio: your own music files as the car radio in GTA VI, a standalone ASI for larp's mods folder"
+description = "K Radio: your own music files as the car radio in GTA VI, a standalone ASI for larp's mods folder"
 license = "GPL-3.0-or-later"
 publish = false
 
 [lib]
-# Built as own_radio.dll, shipped renamed to own_radio.asi (build-asi.ps1).
-name = "own_radio"
+# Built as k_radio.dll, shipped renamed to k_radio.asi (build-asi.ps1).
+name = "k_radio"
 crate-type = ["cdylib"]
 
 [dependencies]
